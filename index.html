@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GoldenHour – Crash Detection & Auto-Alert</title>
+<style>
+:root{--bg:#0f1115;--card:#1a1d24;--text:#f2f3f5;--mut:#9aa0ac;--gold:#f5b301;--red:#e5383b;--green:#2ec27e}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);padding:16px;max-width:560px;margin:auto}
+h1{font-size:1.4rem;margin:0 0 2px}h1 span{color:var(--gold)}p.sub{color:var(--mut);margin:0 0 14px;font-size:.9rem}
+.card{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1}
+button{background:var(--gold);color:#000;border:0;border-radius:10px;padding:12px 14px;font-weight:700;font-size:1rem;cursor:pointer;width:100%}
+button.sec{background:#2a2f3a;color:var(--text)}button.red{background:var(--red);color:#fff}button.green{background:var(--green);color:#000}
+input,textarea{width:100%;padding:10px;border-radius:8px;border:1px solid #333a47;background:#10131a;color:var(--text);margin-bottom:8px;font-size:1rem}
+label{font-size:.8rem;color:var(--mut)}
+.stat{font-size:1.6rem;font-weight:800}.mut{color:var(--mut);font-size:.8rem}
+.bar{height:10px;background:#10131a;border-radius:6px;overflow:hidden;margin-top:6px}.bar>i{display:block;height:100%;width:0;background:var(--green);transition:width .1s}
+#log{font-family:monospace;font-size:.75rem;color:var(--mut);max-height:120px;overflow:auto;white-space:pre-wrap}
+#overlay{display:none;position:fixed;inset:0;background:rgba(180,20,25,.96);z-index:9;padding:24px;text-align:center;flex-direction:column;justify-content:center;gap:14px}
+#overlay.on{display:flex}#count{font-size:6rem;font-weight:900;line-height:1}
+#alertpanel{display:none}#alertpanel.on{display:block}
+a.btn{display:block;text-decoration:none;text-align:center;background:var(--gold);color:#000;padding:13px;border-radius:10px;font-weight:700;margin-bottom:8px}
+a.btn.red{background:var(--red);color:#fff}a.btn.sec{background:#2a2f3a;color:var(--text)}
+pre{white-space:pre-wrap;background:#10131a;padding:10px;border-radius:8px;font-size:.8rem}
+</style>
+</head>
+<body>
+<h1>Golden<span>Hour</span></h1>
+<p class="sub">Your phone detects a crash and calls for help in seconds, even when you can't.</p>
+
+<div class="card">
+  <div class="row">
+    <div><div class="mut">Status</div><div class="stat" id="status">Idle</div></div>
+    <div><div class="mut">Speed</div><div class="stat" id="speed">-- km/h</div></div>
+    <div><div class="mut">Force</div><div class="stat" id="g">0.0 g</div></div>
+  </div>
+  <div class="bar"><i id="gbar"></i></div>
+  <div class="mut" id="gps" style="margin-top:8px">GPS: not started</div>
+  <br><button id="startBtn">Start Ride Monitoring</button>
+</div>
+
+<div class="card">
+  <b>Emergency profile</b> <span class="mut">(stored only on this phone)</span><br><br>
+  <label>Your name</label><input id="name" placeholder="Rahul Sharma">
+  <label>Emergency contact 1 (with country code)</label><input id="c1" inputmode="tel" placeholder="+919876543210">
+  <label>Emergency contact 2</label><input id="c2" inputmode="tel" placeholder="+919812345678">
+  <label>Blood group / medical notes</label><input id="med" placeholder="B+, allergic to penicillin">
+  <button class="sec" id="saveBtn">Save profile</button>
+</div>
+
+<div class="card">
+  <b>Demo mode</b> <span class="mut">(runs fake sensor data through the real detector)</span><br><br>
+  <div class="row">
+    <button class="red" id="simCrash">Simulate crash</button>
+    <button class="sec" id="simDrop">Simulate phone drop</button>
+  </div>
+</div>
+
+<div class="card" id="alertpanel">
+  <b style="color:var(--red)">Crash alert ready to send</b>
+  <pre id="msg"></pre>
+  <a class="btn red" id="call112" href="tel:112">Call 112 now</a>
+  <a class="btn" id="smsBtn" href="#">Send SMS to contacts</a>
+  <a class="btn" id="waBtn" href="#">Send on WhatsApp</a>
+  <a class="btn sec" id="hospBtn" href="#" target="_blank" rel="noopener">Nearest hospitals / trauma centres</a>
+</div>
+
+<div class="card"><div class="mut">Event log</div><div id="log"></div></div>
+
+<div id="overlay">
+  <div style="font-size:1.4rem;font-weight:800">CRASH DETECTED</div>
+  <div id="count">20</div>
+  <div>Sending emergency alert with your location unless you cancel.</div>
+  <button class="green" id="okBtn" style="font-size:1.3rem;padding:18px">I'M OK, CANCEL</button>
+</div>
+
+<script src="detector.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const det = new CrashDetector();
+let running = false, lastPos = null, alertActive = false, timer = null, wake = null, actx = null;
+
+function log(m) { const l = $('log'); l.textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + l.textContent; }
+function setStatus(s) { $('status').textContent = s; }
+
+// ---------- profile ----------
+function loadProfile() {
+  try { const p = JSON.parse(localStorage.getItem('gh_profile') || '{}'); ['name','c1','c2','med'].forEach(k => $(k).value = p[k] || ''); } catch (e) {}
+}
+$('saveBtn').onclick = () => {
+  const p = {}; ['name','c1','c2','med'].forEach(k => p[k] = $(k).value.trim());
+  try { localStorage.setItem('gh_profile', JSON.stringify(p)); log('Profile saved'); } catch (e) { log('Could not save profile'); }
+};
+loadProfile();
+
+// ---------- monitoring ----------
+async function start() {
+  if (running) { stop(); return; }
+  if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+    try { const r = await DeviceMotionEvent.requestPermission(); if (r !== 'granted') { log('Motion permission denied'); return; } } catch (e) { log('Motion permission error'); return; }
+  }
+  window.addEventListener('devicemotion', onMotion);
+  if (navigator.geolocation) navigator.geolocation.watchPosition(onPos, e => { $('gps').textContent = 'GPS: ' + e.message; }, { enableHighAccuracy: true, maximumAge: 1000 });
+  try { if (navigator.wakeLock) wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+  running = true; setStatus('Monitoring'); $('startBtn').textContent = 'Stop Monitoring'; log('Monitoring started');
+}
+function stop() {
+  window.removeEventListener('devicemotion', onMotion); running = false; setStatus('Idle');
+  $('startBtn').textContent = 'Start Ride Monitoring'; try { wake && wake.release(); } catch (e) {} log('Monitoring stopped');
+}
+$('startBtn').onclick = start;
+
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity; if (!a || a.x == null) return;
+  const m = Math.hypot(a.x, a.y, a.z), g = m / 9.81;
+  $('g').textContent = g.toFixed(1) + ' g'; $('gbar').style.width = Math.min(100, g / 10 * 100) + '%';
+  $('gbar').style.background = g > 4 ? 'var(--red)' : 'var(--green)';
+  const ev = det.feed({ t: Date.now(), ax: a.x, ay: a.y, az: a.z });
+  if (ev) handleCrash(ev);
+}
+function onPos(p) {
+  lastPos = p.coords;
+  const kmh = p.coords.speed == null ? null : p.coords.speed * 3.6;
+  if (kmh != null) { det.setSpeed(kmh, Date.now()); $('speed').textContent = Math.round(kmh) + ' km/h'; }
+  $('gps').textContent = 'GPS: locked (±' + Math.round(p.coords.accuracy) + ' m)';
+}
+
+// ---------- alert flow ----------
+function beep() {
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); const o = actx.createOscillator(); o.frequency.value = 880; o.connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.25); } catch (e) {}
+  if (navigator.vibrate) navigator.vibrate(300);
+}
+function handleCrash(ev) {
+  if (alertActive) return; alertActive = true;
+  log('CRASH: ' + ev.peakG + ' g, speed before ' + (ev.speedBefore ?? '?') + ' km/h, severity ' + ev.severity);
+  setStatus('CRASH'); $('overlay').classList.add('on'); let n = 20; $('count').textContent = n; beep();
+  timer = setInterval(() => { n--; $('count').textContent = n; beep(); if (n <= 0) { clearInterval(timer); sendAlert(ev); } }, 1000);
+  $('okBtn').onclick = () => { clearInterval(timer); $('overlay').classList.remove('on'); alertActive = false; setStatus(running ? 'Monitoring' : 'Idle'); log('User cancelled: I am OK'); };
+}
+function getPos() {
+  return new Promise(res => {
+    if (lastPos) return res(lastPos);
+    if (!navigator.geolocation) return res(null);
+    navigator.geolocation.getCurrentPosition(p => res(p.coords), () => res(null), { timeout: 4000 });
+  });
+}
+async function sendAlert(ev) {
+  $('overlay').classList.remove('on');
+  const pos = await getPos(); const name = $('name').value.trim() || 'The rider';
+  const loc = pos ? 'https://maps.google.com/?q=' + pos.latitude.toFixed(6) + ',' + pos.longitude.toFixed(6) + ' (±' + Math.round(pos.accuracy) + ' m)' : 'Location unavailable';
+  const msg = 'EMERGENCY - GoldenHour crash alert\n' + name + ' may have been in a road accident at ' + new Date().toLocaleTimeString() + '.\n' +
+    'Impact ' + ev.peakG + ' g, speed before impact ' + (ev.speedBefore ?? 'unknown') + ' km/h, severity ' + ev.severity + '.\n' +
+    'Live location: ' + loc + '\n' + ($('med').value.trim() ? 'Medical info: ' + $('med').value.trim() + '\n' : '') + 'Please call 112 / send help immediately.';
+  $('msg').textContent = msg;
+  const nums = [$('c1').value, $('c2').value].map(s => s.replace(/[^\d+]/g, '')).filter(Boolean);
+  const sep = /iPad|iPhone/.test(navigator.userAgent) ? '&' : '?';
+  $('smsBtn').href = 'sms:' + nums.join(',') + sep + 'body=' + encodeURIComponent(msg);
+  $('waBtn').href = nums[0] ? 'https://wa.me/' + nums[0].replace('+', '') + '?text=' + encodeURIComponent(msg) : '#';
+  $('hospBtn').href = 'https://www.google.com/maps/search/trauma+hospital' + (pos ? '/@' + pos.latitude + ',' + pos.longitude + ',14z' : '');
+  $('alertpanel').classList.add('on'); $('alertpanel').scrollIntoView({ behavior: 'smooth' });
+  setStatus('ALERT SENT'); log('Alert prepared for ' + nums.length + ' contact(s) + 112'); beep();
+  if (nums.length) { try { location.href = $('smsBtn').href; } catch (e) {} }
+  alertActive = false;
+}
+
+// ---------- simulation (real detector, virtual time) ----------
+function simulate(kind) {
+  const d = new CrashDetector(); let t = 0, ev = null; const speed = kind === 'drop' ? 0 : 62; const peak = kind === 'drop' ? 6 : 9;
+  const step = (ax, ay, az) => { const e = d.feed({ t, ax, ay, az }); if (e) ev = e; t += 20; };
+  d.setSpeed(speed, 0); d.setSpeed(speed, 6000);
+  while (t < 8000) step(0, 0, 9.81 + (Math.random() - .5) * 1.2);
+  for (let i = 0; i < 3; i++) step(0, 0, peak * 9.81);
+  d.setSpeed(0, t);
+  for (let i = 0; i < 250; i++) step(0, 0, 9.81 + (Math.random() - .5) * .2);
+  log('Simulated ' + (kind === 'drop' ? 'phone drop at 0 km/h (6 g)' : 'crash at 62 km/h (9 g) then stillness'));
+  if (ev) { $('speed').textContent = '62 km/h'; handleCrash(ev); } else log('Detector: no crash (correctly ignored)');
+}
+$('simCrash').onclick = () => simulate('crash');
+$('simDrop').onclick = () => simulate('drop');
+</script>
+</body>
+</html>
